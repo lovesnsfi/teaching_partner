@@ -25,6 +25,7 @@ import {
   readdirSync
 } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { execFile } from 'node:child_process'
 import {
   listAvDevices,
   startRecording,
@@ -431,6 +432,34 @@ const MIME_MAP = {
 function mimeOf(p) {
   const ext = extname(p || '').replace(/^\./, '').toLowerCase()
   return MIME_MAP[ext] || 'application/octet-stream'
+}
+
+// 尽力而为地放行本程序 TCP 41235 入站（反向 accept 需要），详见上面调用处的说明。
+// 先删后加：保证规则始终指向当前 exe（开发态是 electron 二进制、安装态是 app.exe、
+// 升级后路径也最新），且幂等、不会产生重复规则。
+function ensureFirewallRule() {
+  if (process.platform !== 'win32') return
+  const name = '局域网沟通广播 信令端口'
+  const nameArg = `name="${name}"`
+  const addArgs = [
+    'advfirewall',
+    'firewall',
+    'add',
+    'rule',
+    nameArg,
+    'dir=in',
+    'action=allow',
+    'protocol=TCP',
+    'localport=41235',
+    `program="${process.execPath}"`
+  ]
+  try {
+    execFile('netsh', ['advfirewall', 'firewall', 'delete', 'rule', nameArg], () => {
+      execFile('netsh', addArgs, () => {})
+    })
+  } catch {
+    /* 非 Windows 或命令不可用，忽略 */
+  }
 }
 
 // 接收端：处理文件相关消息。
@@ -891,6 +920,13 @@ app.whenReady().then(async () => {
   })
   signaling.on('error', (err) => console.error('[signal] error', err))
 
+  // 尽力而为地放行本程序 TCP 41235 入站（详见 build/installer.nsh 的说明）。
+  // 文件传输时接收方回传的 accept 是【反向入站】到发送方该端口，若被 Windows 防火墙
+  // 拦截，发送方收不到 accept、永不开始分片，接收方进度条卡 0%。安装器已以管理员权限
+  // 加好规则；这里再补一道：开发模式或已安装但未走安装器的副本，若以管理员运行也能自动补上。
+  // 非管理员时 netsh 会静默失败，不阻塞启动、无副作用。
+  ensureFirewallRule()
+
   // 3) renderer -> main IPC 桥接
   ipcMain.handle('self:info', () => selfInfo())
 
@@ -1304,10 +1340,24 @@ app.whenReady().then(async () => {
       preRecvDest.set(fileId, res.filePath)
     }
     pendingIn.delete(fileId)
-    if (signaling && info.fromIp) {
-      signaling.send(info.fromIp, { type: 'file', action: 'accept', fileId })
+    // 关键修复：之前是火忘式发送，若对方防火墙挡住反向 41235 入站，accept 会静默
+    // 丢失，接收端永远卡在「接收中 0%」。这里真正等待送达并失败可见。
+    let delivered = false
+    for (let attempt = 0; attempt < 3 && !delivered; attempt++) {
+      if (signaling && info.fromIp) {
+        delivered = await signaling.send(info.fromIp, {
+          type: 'file',
+          action: 'accept',
+          fileId
+        })
+      }
+      if (!delivered) await new Promise((r) => setTimeout(r, 400))
     }
-    return { ok: true }
+    if (!delivered) {
+      // 没送达：把信息放回待确认队列，方便用户在 UI 上重试
+      pendingIn.set(fileId, info)
+    }
+    return { ok: delivered }
   })
 
   // 接收方拒绝接收

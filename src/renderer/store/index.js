@@ -856,14 +856,17 @@ export const useStore = defineStore('app', {
         sending: direct,
         waiting: !direct
       }
-      window.api.sendFile({
-        fileId,
-        ips,
-        convId,
-        groupId,
-        direct,
-        file
-      })
+  // 注意：file 来自 pending(ref) 或消息对象，已是 Vue 响应式代理。
+  // 直接跨 IPC 传给主进程会被结构化克隆拒绝（#<Object> could not be cloned），
+  // 导致发送在这里抛异常、文件发不出去。必须转成普通对象快照再发送。
+  window.api.sendFile({
+    fileId,
+    ips,
+    convId,
+    groupId,
+    direct,
+    file: { name: file.name, size: file.size, mime: file.mime, path: file.path }
+  })
       this._appendMsg(convId, {
         from: this.self.id,
         fromName: this.self.name,
@@ -986,7 +989,8 @@ export const useStore = defineStore('app', {
       this.fileRecv[m.fileId] = {
         received: 0,
         total: m.total || 0,
-        name: m.name
+        name: m.name,
+        recvStarted: false
       }
       // 会话键：群聊用 groupId；单聊用「发送方设备 id」（不能直接用对端传来的 convId，
       // 那是「对端的会话键」，单聊时等于本端 id，会落到本端自己的会话桶里）
@@ -1020,12 +1024,15 @@ export const useStore = defineStore('app', {
       if (exist) {
         exist.awaiting = false
         exist.receiving = true
+        exist.recvFailed = false
+        if (this.fileRecv[m.fileId]) this.fileRecv[m.fileId].recvStarted = true
         return
       }
       this.fileRecv[m.fileId] = {
         received: 0,
         total: m.total || 0,
-        name: m.name
+        name: m.name,
+        recvStarted: true
       }
       this._appendMsg(convId, {
         from: m.from || '?',
@@ -1067,9 +1074,27 @@ export const useStore = defineStore('app', {
     // 用户取消则不发送 accept（对方仍处于「等待接收」状态）。
     async acceptFile(fileId, saveAs = false) {
       const r = await window.api.acceptFile({ fileId, saveAs: !!saveAs })
-      if (!r || !r.ok) return false
-      this._patchFileMsg(fileId, { awaiting: false, receiving: true, rejected: false })
+      if (!r || !r.ok) {
+        // 接收确认没真正送达对方（常见：对方防火墙拦截反向 41235 入站），
+        // 回退到「待接收」让用户能重试，而不是卡在「接收中 0%」毫无提示。
+        ElMessage.error('接收请求未送达对方，请重试（可能是对方防火墙拦截）')
+        this._patchFileMsg(fileId, { awaiting: true, receiving: false, rejected: false, recvFailed: false })
+        return false
+      }
+      this._patchFileMsg(fileId, { awaiting: false, receiving: true, rejected: false, recvFailed: false })
+      // 点击接收后若 8 秒内没收到首个分片，标记接收失败（对方未真正开始发送）
+      this._armRecvTimeout(fileId)
       return true
+    },
+    // 接收确认已送达后，等待对方真正开始发送；超时未收到首片则判定接收失败
+    _armRecvTimeout(fileId) {
+      setTimeout(() => {
+        const f = this.fileRecv[fileId]
+        if (f && !f.recvStarted) {
+          this._patchFileMsg(fileId, { receiving: false, recvFailed: true })
+          ElMessage.error('对方迟迟未开始发送，接收失败，可重新点击「接收」重试')
+        }
+      }, 8000)
     },
     // 接收方拒绝接收：通知对方，并把卡片标记为「已拒绝」
     rejectFile(fileId) {

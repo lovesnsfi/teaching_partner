@@ -123,6 +123,9 @@
                     >· 接收中 {{ recvPct(m.fileId) }}%</template
                   >
                   <template v-else-if="m.rejected">· 已拒绝</template>
+                  <template v-else-if="m.recvFailed"
+                    >· 接收失败（对方未响应）</template
+                  >
                   <template v-else-if="m.waiting">· 等待对方接收…</template>
                   <template v-else-if="m.sending || sending(m.fileId)"
                     >· 发送中 {{ sendPct(m.fileId) }}%</template
@@ -158,7 +161,7 @@
 
               <!-- 接收方：等待用户确认接收（另存为会先弹出保存对话框） -->
               <div
-                v-else-if="m.awaiting"
+                v-else-if="m.awaiting || m.recvFailed"
                 class="flex gap-1 ml-auto flex-none items-center"
               >
                 <el-button
