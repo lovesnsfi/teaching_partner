@@ -85,7 +85,7 @@
           <div class="p-2.5 rounded-lg border border-slate-200">
             <div class="text-[13px] text-slate-700 mb-1">保存位置</div>
             <div class="text-[12px] text-slate-400 break-all leading-relaxed">
-              {{ store.recorder.saveDir || '视频 / 局域网沟通广播' }}
+              {{ store.recorder.saveDir || '视频 / 教学伴侣' }}
             </div>
             <p class="text-[11px] text-slate-400 mt-1 leading-relaxed">
               在「设置 → 录屏」中修改目录与设备。

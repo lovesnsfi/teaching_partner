@@ -6,27 +6,105 @@
     @dragleave.prevent="onDragLeave"
     @drop.prevent="onDrop"
   >
+    <!-- 聊天背景水印：用户名@设备名，倾斜平铺，仅在消息区透出（头部/输入区为不透明白底覆盖） -->
+    <div class="chat-watermark" :style="watermarkStyle" aria-hidden="true"></div>
+
     <div
-      class="px-4 py-3 border-b border-slate-200 flex items-center gap-2 flex-none"
+      class="relative z-10 px-4 py-2.5 border-b border-slate-200 flex items-center gap-2 flex-none bg-white"
     >
       <span class="font-semibold text-slate-700">聊天</span>
-      <span class="text-[13px] text-slate-400"
+      <span class="text-[13px] text-slate-400 truncate"
         >→ {{ store.activeName || '未选择' }}</span
       >
-      <el-button
-        v-if="store.isGroupActive"
-        class="ml-auto"
+      <div v-if="store.activeChatId" class="ml-auto flex items-center gap-1 flex-none">
+        <el-tooltip content="搜索聊天记录" placement="top">
+          <button
+            class="tool-btn"
+            :class="{ 'tool-btn-active': showSearch }"
+            type="button"
+            @click="toggleSearch"
+          >
+            <el-icon><Search /></el-icon>
+          </button>
+        </el-tooltip>
+        <el-dropdown trigger="click" @command="onExportCommand">
+          <el-button size="small" text bg title="导出聊天记录">
+            <el-icon class="mr-1"><Download /></el-icon>导出
+          </el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="current:txt">当前会话 · TXT</el-dropdown-item>
+              <el-dropdown-item command="current:json">当前会话 · JSON</el-dropdown-item>
+              <el-dropdown-item command="current:csv">当前会话 · CSV</el-dropdown-item>
+              <el-dropdown-item divided command="all:txt">全部会话 · TXT</el-dropdown-item>
+              <el-dropdown-item command="all:json">全部会话 · JSON</el-dropdown-item>
+              <el-dropdown-item command="all:csv">全部会话 · CSV</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+        <el-button
+          v-if="store.isGroupActive"
+          size="small"
+          type="danger"
+          plain
+          @click="store.leaveGroup(store.activeChatId)"
+        >
+          <el-icon class="mr-1"><Remove /></el-icon>退群
+        </el-button>
+      </div>
+    </div>
+
+    <!-- 聊天记录搜索栏 -->
+    <div
+      v-if="showSearch"
+      class="relative z-10 px-4 py-2 border-b border-slate-200 bg-slate-50 flex items-center gap-2 flex-none"
+    >
+      <el-select
+        v-model="searchScope"
         size="small"
-        type="danger"
-        plain
-        @click="store.leaveGroup(store.activeChatId)"
+        class="search-scope"
+        @change="searchPage = 0"
       >
-        <el-icon class="mr-1"><Remove /></el-icon>退群
+        <el-option label="当前会话" value="current" />
+        <el-option label="全部会话" value="all" />
+      </el-select>
+      <el-input
+        v-model="searchKeyword"
+        size="small"
+        clearable
+        placeholder="搜索文字、表情、文件名或发送人"
+        class="search-keyword"
+        @keydown.enter.prevent="nextResult"
+        @keydown.esc.prevent="toggleSearch"
+      />
+      <span class="search-count text-[11px] text-slate-400 whitespace-nowrap">
+        {{ searchResults.length ? `${searchCursor + 1} / ${searchResults.length}` : '无匹配' }}
+      </span>
+      <el-button
+        size="small"
+        text
+        class="search-act"
+        :disabled="!searchResults.length"
+        @click="prevResult"
+      >
+        上一条
+      </el-button>
+      <el-button
+        size="small"
+        text
+        class="search-act"
+        :disabled="!searchResults.length"
+        @click="nextResult"
+      >
+        下一条
+      </el-button>
+      <el-button size="small" text class="search-act" title="关闭搜索" @click="toggleSearch">
+        <el-icon><Close /></el-icon>
       </el-button>
     </div>
 
     <div
-      class="flex-1 overflow-auto p-4 space-y-3"
+      class="relative z-10 flex-1 overflow-auto p-4 space-y-3"
       ref="listEl"
       @scroll.passive="onScroll"
     >
@@ -55,8 +133,9 @@
       <div
         v-for="(m, i) in visibleMessages"
         :key="offset + i"
-        class="flex flex-col"
-        :class="m.mine ? 'items-end' : 'items-start'"
+        :data-msg-index="offset + i"
+        class="flex flex-col rounded-lg transition-colors"
+        :class="[m.mine ? 'items-end' : 'items-start', highlightIndex === offset + i ? 'msg-highlight' : '']"
       >
         <div
           class="text-[11px] text-slate-400 mb-1 px-0.5 max-w-[80%] truncate"
@@ -234,7 +313,7 @@
     </div>
 
     <div
-      class="relative px-1 py-1 border-t border-slate-200 flex-none bg-white"
+      class="relative z-10 px-1 py-1 border-t border-slate-200 flex-none bg-white"
       v-if="store.activeChatId"
       ref="composerEl"
     >
@@ -417,6 +496,28 @@ import ForwardDialog from './ForwardDialog.vue'
 
 const store = useStore()
 const text = ref('')
+
+// ===== 聊天背景水印：用户名@设备名，倾斜平铺 =====
+function escapeXml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+// 把水印文字编码成一张可平铺的 SVG 背景图（淡灰、旋转 -24°，与截图一致）。
+const watermarkStyle = computed(() => {
+  const name = store.self.name || '未命名'
+  const host = store.self.host || '本机'
+  const label = escapeXml(`${name}@${host}`)
+  const svg =
+    `<svg xmlns='http://www.w3.org/2000/svg' width='300' height='200'>` +
+    `<text x='10' y='150' transform='rotate(-24 10 150)' ` +
+    `font-family='Microsoft YaHei,SimHei,sans-serif' font-size='15' ` +
+    `fill='#cbd5e1' fill-opacity='0.55'>${label}</text></svg>`
+  return {
+    backgroundImage: `url("data:image/svg+xml,${encodeURIComponent(svg)}")`
+  }
+})
 
 // ===== 待发送附件（选文件 / 拖拽后暂存，点「发送」才真正发起传输）=====
 const pending = ref([])
@@ -665,7 +766,10 @@ async function onPaste(e) {
         return
       }
       try {
-        const file = await window.api.saveClipboardImage(blob, it.type)
+        // 主进程 save:clipboardImage 约定收 data URL 字符串（而非 Blob），
+        // 这里先把剪贴板图片读成 data URL 再传，否则主进程会因类型不符直接返回 null。
+        const dataUrl = await blobToDataUrl(blob)
+        const file = await window.api.saveClipboardImage(dataUrl, it.type)
         if (!file) {
           ElMessage.error('图片保存失败')
           return
@@ -677,6 +781,16 @@ async function onPaste(e) {
       return
     }
   }
+}
+
+// 把剪贴板图片 Blob 读成 data URL 字符串（主进程保存接口所需格式）
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = () => reject(new Error('读取剪贴板图片失败'))
+    reader.readAsDataURL(blob)
+  })
 }
 
 function fmt(ts) {
@@ -772,14 +886,116 @@ watch(
 // 切换会话时重置渲染窗口，只显示该会话最近 PAGE 条
 watch(
   () => store.activeChatId,
-  async () => {
+  async (id) => {
     visibleCount.value = PAGE
     loadingMore.value = false
     pending.value = [] // 切换会话时清空待发送附件，避免发错人
+    // 未选中会话时隐藏搜索栏，避免头部操作消失后仍残留一条空搜索栏
+    if (!id && showSearch.value) toggleSearch()
     await nextTick()
     if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight
   }
 )
+
+// ===== 聊天记录搜索 =====
+const showSearch = ref(false)
+const searchKeyword = ref('')
+const searchScope = ref('current')
+const searchCursor = ref(0)
+const highlightIndex = ref(-1)
+let highlightTimer = null
+
+const searchResults = computed(() => {
+  const kw = searchKeyword.value.trim().toLowerCase()
+  if (!kw) return []
+  const convs =
+    searchScope.value === 'current'
+      ? store.activeChatId
+        ? [[store.activeChatId, store.activeMessages]]
+        : []
+      : Object.entries(store.messages || {})
+  const out = []
+  for (const [cid, arr] of convs) {
+    for (let i = 0; i < (arr || []).length; i++) {
+      const m = arr[i]
+      const hay = [m.text, m.sticker, m.fromName, m.file && m.file.name]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+      if (hay.includes(kw)) out.push({ convId: cid, index: i, m })
+    }
+  }
+  out.sort((a, b) => (a.m.ts || 0) - (b.m.ts || 0))
+  return out.slice(0, 300)
+})
+
+watch([searchKeyword, searchScope], () => {
+  searchCursor.value = 0
+})
+
+function toggleSearch() {
+  showSearch.value = !showSearch.value
+  if (!showSearch.value) {
+    searchKeyword.value = ''
+    highlightIndex.value = -1
+  }
+}
+
+async function jumpToResult(r) {
+  if (!r) return
+  if (store.activeChatId !== r.convId) {
+    store.setActiveChat(r.convId)
+    // 等切换会话的 watch 完成后再调整渲染窗口，避免被重置
+    await new Promise((resolve) => setTimeout(resolve, 60))
+  }
+  const total = (store.messages[r.convId] || []).length
+  visibleCount.value = Math.min(total, Math.max(PAGE, total - r.index + 8))
+  await nextTick()
+  const el = listEl.value
+  if (el) {
+    const target = el.querySelector(`[data-msg-index="${r.index}"]`)
+    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    else el.scrollTop = el.scrollHeight * (r.index / Math.max(1, total))
+  }
+  highlightIndex.value = r.index
+  if (highlightTimer) clearTimeout(highlightTimer)
+  highlightTimer = setTimeout(() => {
+    highlightIndex.value = -1
+  }, 2600)
+}
+
+function prevResult() {
+  const n = searchResults.value.length
+  if (!n) return
+  searchCursor.value = (searchCursor.value - 1 + n) % n
+  jumpToResult(searchResults.value[searchCursor.value])
+}
+function nextResult() {
+  const n = searchResults.value.length
+  if (!n) return
+  searchCursor.value = (searchCursor.value + 1) % n
+  jumpToResult(searchResults.value[searchCursor.value])
+}
+
+// ===== 聊天记录导出 =====
+async function onExportCommand(cmd) {
+  const [scope, format] = String(cmd || '').split(':')
+  const convId = scope === 'current' ? store.activeChatId : null
+  if (scope === 'current' && !convId) {
+    ElMessage.warning('请先选择一个会话')
+    return
+  }
+  try {
+    const p = await window.api.exportChat({
+      convId,
+      convName: scope === 'current' ? store.activeName : '全部会话',
+      format
+    })
+    if (p) ElMessage.success('聊天记录已导出：' + p)
+  } catch (e) {
+    ElMessage.error('导出失败：' + ((e && e.message) || e))
+  }
+}
 </script>
 
 <style scoped>
@@ -1041,5 +1257,34 @@ watch(
 .drag-overlay-text {
   font-size: 15px;
   font-weight: 600;
+}
+/* 聊天背景水印层：铺满整块聊天区、不响应鼠标、置于内容之下 */
+.chat-watermark {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-repeat: repeat;
+  background-position: 0 0;
+}
+/* 搜索命中定位高亮 */
+.msg-highlight {
+  background-color: #fef08a;
+  box-shadow: 0 0 0 4px #fef08a;
+}
+/* Tailwind v4 工具类位于 @layer utilities，优先级低于未分层的 Element Plus 样式，
+   el-select / el-input 的宽度与 flex 必须在 scoped 中覆盖，否则下拉框会撑满整行把后续控件挤出可视区 */
+.search-scope {
+  --el-select-width: 104px;
+  width: 104px;
+  flex: none;
+}
+.search-keyword {
+  flex: 1 1 0%;
+  min-width: 0;
+}
+.search-count,
+.search-act {
+  flex: none;
 }
 </style>

@@ -6,7 +6,7 @@ cd /d "%~dp0"
 set "REPO_URL=https://github.com/lovesnsfi/teaching_partner"
 
 echo ============================================================
-echo   局域网沟通广播 - 一键发布
+echo   教学伴侣 - 一键发布
 echo   用法: release.bat [patch^|minor^|major^|版本号]
 echo          不带参数 = patch，例如 0.2.3 -^> 0.2.4
 echo ============================================================

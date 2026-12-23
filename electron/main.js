@@ -48,6 +48,7 @@ import { Signaling } from './signaling.js'
 import { getAppIcon } from './icon.js'
 import { createPersistence } from './persist.js'
 import { setupAutoUpdater } from './updater.js'
+import { runDiagnostics, autoFix, exportReport } from './diagnostics.js'
 
 // CJS 环境下 __dirname 为内置全局，无需自行定义
 const DIST = join(__dirname, '../renderer')
@@ -70,6 +71,8 @@ let myAvatar = ''
 let discovery = null
 let signaling = null
 let persist = null // 本地持久化后端（SQLite 或 JSON 文件）
+// 窗口位置 / 全屏状态记忆（跨重启、跨多显示器，持久化在 kv 表 ui_state）
+let uiState = { mainBounds: null, viewerBounds: null, viewerFullscreen: false }
 
 // 允许 Electron 在无用户手势时自动播放音频（收到新消息的提示音）
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
@@ -100,6 +103,93 @@ let broadcastWin = null
 // 观看窗口关闭的原因，随 'closed' 事件一并传给主窗口（见 createBroadcastWindow）
 let closeReason = ''
 
+// ===== 多显示器与窗口状态记忆 =====
+function loadUiState() {
+  if (!persist) return
+  try {
+    const saved = persist.getKV('ui_state', null)
+    if (saved && typeof saved === 'object') uiState = { ...uiState, ...saved }
+  } catch {
+    /* ignore */
+  }
+}
+
+function saveUiState() {
+  if (!persist) return
+  try {
+    persist.setKV('ui_state', uiState)
+  } catch {
+    /* ignore */
+  }
+}
+
+// 校验已保存的窗口位置：优先原显示器，若该显示器已拔掉则回退到与之重叠最多的显示器，
+// 并把坐标 clamp 到工作区内，避免窗口跑到屏幕外「找不到」。
+function safeBoundsForDisplay(saved, fallbackW, fallbackH) {
+  if (!saved || !Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return null
+  const displays = screen.getAllDisplays() || []
+  if (!displays.length) return null
+  let display = displays.find((d) => d.id === saved.displayId)
+  if (!display) {
+    const w = saved.width || fallbackW
+    const h = saved.height || fallbackH
+    let best = 0
+    for (const d of displays) {
+      const a = d.workArea
+      const inter =
+        Math.max(0, Math.min(saved.x + w, a.x + a.width) - Math.max(saved.x, a.x)) *
+        Math.max(0, Math.min(saved.y + h, a.y + a.height) - Math.max(saved.y, a.y))
+      if (inter > best) {
+        best = inter
+        display = d
+      }
+    }
+  }
+  if (!display) display = screen.getPrimaryDisplay()
+  const a = display.workArea
+  const width = Math.min(Math.max(saved.width || fallbackW, 600), a.width)
+  const height = Math.min(Math.max(saved.height || fallbackH, 400), a.height)
+  const x = Math.min(Math.max(saved.x, a.x), a.x + a.width - width)
+  const y = Math.min(Math.max(saved.y, a.y), a.y + a.height - height)
+  return { x, y, width, height, displayId: display.id, maximized: !!saved.maximized }
+}
+
+function currentBounds(winObj) {
+  const b = winObj.getBounds()
+  let displayId = null
+  try {
+    displayId = screen.getDisplayMatching(b).id
+  } catch {
+    /* ignore */
+  }
+  return { ...b, displayId, maximized: winObj.isMaximized() }
+}
+
+const boundsTimers = {}
+function watchWindowBounds(winObj, key, skipFullscreen = false) {
+  if (!winObj) return
+  const save = () => {
+    if (!winObj || winObj.isDestroyed()) return
+    if (skipFullscreen && winObj.isFullScreen()) return
+    uiState[key] = currentBounds(winObj)
+    saveUiState()
+  }
+  const schedule = () => {
+    clearTimeout(boundsTimers[key])
+    boundsTimers[key] = setTimeout(save, 400)
+  }
+  winObj.on('resize', schedule)
+  winObj.on('move', schedule)
+  winObj.on('maximize', schedule)
+  winObj.on('unmaximize', schedule)
+  winObj.on('enter-full-screen', schedule)
+  winObj.on('leave-full-screen', schedule)
+  winObj.on('close', () => {
+    clearTimeout(boundsTimers[key])
+    save()
+  })
+}
+
 // 定位打包内置头像目录：dev 在 app.getAppPath()/assets/avatar，
 // 打包后由 extraResources 放在 resources/assets/avatar。
 function avatarDir() {
@@ -120,12 +210,14 @@ function avatarDir() {
 }
 
 function createWindow() {
+  const saved = safeBoundsForDisplay(uiState.mainBounds, 1180, 760)
   win = new BrowserWindow({
-    width: 1180,
-    height: 760,
+    width: saved ? saved.width : 1180,
+    height: saved ? saved.height : 760,
+    ...(saved ? { x: saved.x, y: saved.y } : {}),
     minWidth: 900,
     minHeight: 600,
-    title: '局域网沟通广播',
+    title: '教学伴侣',
     frame: false, // 无边框窗口，标题栏由 Web 自绘
     icon: trayIcon,
     webPreferences: {
@@ -135,6 +227,8 @@ function createWindow() {
       sandbox: false
     }
   })
+  if (saved && saved.maximized) win.maximize()
+  watchWindowBounds(win, 'mainBounds')
   if (RENDERER_DEV_URL) win.loadURL(RENDERER_DEV_URL)
   else win.loadFile(join(DIST, 'index.html'))
   // 关闭时不真正退出，而是最小化到托盘（仅托盘菜单「退出」才真正退出）
@@ -260,9 +354,11 @@ function createBroadcastWindow(info = {}) {
     broadcastWin.focus()
     return broadcastWin
   }
+  const saved = safeBoundsForDisplay(uiState.viewerBounds, 1280, 740)
   broadcastWin = new BrowserWindow({
-    width: 1280,
-    height: 740,
+    width: saved ? saved.width : 1280,
+    height: saved ? saved.height : 740,
+    ...(saved ? { x: saved.x, y: saved.y } : {}),
     minWidth: 640,
     minHeight: 420,
     title: info.name ? `${info.name} 的屏幕广播` : '屏幕广播',
@@ -276,6 +372,25 @@ function createBroadcastWindow(info = {}) {
       sandbox: false
     }
   })
+  // 恢复上次观看窗口的位置 / 显示器 / 全屏状态
+  watchWindowBounds(broadcastWin, 'viewerBounds', true)
+  // 窗口级全屏（Electron setFullScreen）与 DOM Fullscreen API 不一定同步，
+  // 由主进程直接监听全屏事件来记忆，最可靠
+  broadcastWin.on('enter-full-screen', () => {
+    uiState.viewerFullscreen = true
+    saveUiState()
+  })
+  broadcastWin.on('leave-full-screen', () => {
+    uiState.viewerFullscreen = false
+    saveUiState()
+  })
+  if (uiState.viewerFullscreen) {
+    try {
+      broadcastWin.setFullScreen(true)
+    } catch {
+      /* ignore */
+    }
+  }
   // 通过 query 把老师信息带进渲染层，供窗口自行完成「请求推流 → 收流」的握手
   const query = {
     broadcast: '1',
@@ -434,32 +549,44 @@ function mimeOf(p) {
   return MIME_MAP[ext] || 'application/octet-stream'
 }
 
-// 尽力而为地放行本程序 TCP 41235 入站（反向 accept 需要），详见上面调用处的说明。
-// 先删后加：保证规则始终指向当前 exe（开发态是 electron 二进制、安装态是 app.exe、
-// 升级后路径也最新），且幂等、不会产生重复规则。
+// 尽力而为地放行本程序入站端口（先删后加，幂等、指向当前 exe）：
+//   · TCP 41235：聊天 / 文件 / WebRTC 信令服务端口（含文件传输反向 accept）。
+//   · UDP 41234：局域网设备发现（hello/bye 广播）。Windows 在 Public 网络配置下
+//     默认拦截入站，若不单独放行，会出现「一端看得见另一端、另一端看不见」的
+//     单向在线 + 单向发不出消息的现象。
+// 安装器已以管理员权限加好规则；这里再补一道：开发模式或已安装但未走安装器的副本，
+// 若以管理员运行也能自动补上。非管理员时 netsh 会静默失败，不阻塞启动、无副作用。
+// 返回 Promise<boolean>：启动时火忘式调用，网络自检「一键修复」则等待结果
 function ensureFirewallRule() {
-  if (process.platform !== 'win32') return
-  const name = '局域网沟通广播 信令端口'
-  const nameArg = `name="${name}"`
-  const addArgs = [
-    'advfirewall',
-    'firewall',
-    'add',
-    'rule',
-    nameArg,
-    'dir=in',
-    'action=allow',
-    'protocol=TCP',
-    'localport=41235',
-    `program="${process.execPath}"`
+  if (process.platform !== 'win32') return Promise.resolve(false)
+  const rules = [
+    { name: '教学伴侣 信令端口', protocol: 'TCP', localport: '41235' },
+    { name: '教学伴侣 发现端口', protocol: 'UDP', localport: '41234' }
   ]
-  try {
-    execFile('netsh', ['advfirewall', 'firewall', 'delete', 'rule', nameArg], () => {
-      execFile('netsh', addArgs, () => {})
+  const apply = (r) =>
+    new Promise((resolve) => {
+      const nameArg = `name="${r.name}"`
+      const addArgs = [
+        'advfirewall',
+        'firewall',
+        'add',
+        'rule',
+        nameArg,
+        'dir=in',
+        'action=allow',
+        `protocol=${r.protocol}`,
+        `localport=${r.localport}`,
+        `program="${process.execPath}"`
+      ]
+      try {
+        execFile('netsh', ['advfirewall', 'firewall', 'delete', 'rule', nameArg], () => {
+          execFile('netsh', addArgs, (err) => resolve(!err))
+        })
+      } catch {
+        resolve(false)
+      }
     })
-  } catch {
-    /* 非 Windows 或命令不可用，忽略 */
-  }
+  return Promise.all(rules.map(apply)).then((rs) => rs.every(Boolean))
 }
 
 // 接收端：处理文件相关消息。
@@ -555,7 +682,7 @@ function handleFileMessage(msg) {
   let rec = fileRecv.get(msg.fileId)
   if (!rec) {
     // 「另存为」时用户已选定目标路径，直接写入该路径；
-    // 否则先写临时文件，全部收齐后再挪到「下载/局域网沟通广播」目录。
+    // 否则先写临时文件，全部收齐后再挪到「下载/教学伴侣」目录。
     const destPath = preRecvDest.get(msg.fileId) || null
     const tmp = join(app.getPath('temp'), `lanfile-${msg.fileId}.part`)
     rec = {
@@ -607,7 +734,7 @@ function handleFileMessage(msg) {
     rec.stream.end(() => {
       let finalPath = rec.destPath
       if (!finalPath) {
-        const dir = join(app.getPath('downloads'), '局域网沟通广播')
+        const dir = join(app.getPath('downloads'), '教学伴侣')
         mkdirSync(dir, { recursive: true })
         finalPath = uniqueName(dir, msg.name)
         try {
@@ -858,11 +985,14 @@ app.whenReady().then(async () => {
   // 否则安装器会检测到"程序还在运行"并要求用户手动关闭。
   setupAutoUpdater(() => win, cleanupBeforeUpdate)
 
+  // 恢复窗口位置 / 多显示器记忆（必须在 createWindow 之前）
+  loadUiState()
+
   createWindow()
 
   // 系统托盘：最小化后驻留右下角，仅右键菜单「退出」真正退出
   tray = new Tray(trayIcon)
-  tray.setToolTip('局域网沟通广播')
+  tray.setToolTip('教学伴侣')
   tray.on('click', () => showWindow())
   tray.setContextMenu(
     Menu.buildFromTemplate([
@@ -891,10 +1021,42 @@ app.whenReady().then(async () => {
     if (win) win.webContents.send('lan:devices', list)
   })
   discovery.on('error', (err) => console.error('[lan] error', err))
+  // 反向在线推送：本机一旦通过 UDP 发现某对端，就主动用 TCP 41235 推一条「我在线」给它。
+  // 这样即便对端 UDP 入站被防火墙挡（收不到我的 UDP hello），也能经由这条 TCP 连接
+  // 学到我的 IP，从而把我标为在线、并能在 devices 里拿到 IP 回消息。无需改防火墙、无需先发消息。
+  // 每条对端最多每 8s 推一次，避免 hello 每 3s 触发过多连接。
+  const _lastPresence = new Map()
+  discovery.on('peer-seen', (peer) => {
+    if (!peer || !peer.ip || !peer.id || peer.id === SELF_ID) return
+    const now = Date.now()
+    const last = _lastPresence.get(peer.id) || 0
+    if (now - last < 8000) return
+    _lastPresence.set(peer.id, now)
+    signaling.send(peer.ip, {
+      type: 'presence',
+      id: SELF_ID,
+      name: self.name,
+      host: os.hostname(),
+      avatar: self.avatar,
+      port: SIGNAL_PORT
+    })
+  })
 
   // 2) 聊天 + 信令服务
   signaling = new Signaling(self)
   signaling.on('message', (msg) => {
+    // 通过 TCP 信令反推对端在线状态与 IP：即便 UDP 发现被防火墙挡住，只要对方
+    // 主动连过本机（发消息 / 文件 / 信令），本机就能学到它的 IP，从而把对方标记为
+    // 在线并在 devices 中拿到 IP 以便回消息。这是发现失败时的兜底，避免「看得见
+    // 对方却发不出消息 / 对方头像一直是灰的」。
+    if (discovery && msg && msg.from && msg._from) {
+      discovery.notePeer({
+        id: msg.from,
+        ip: msg._from,
+        name: msg.fromName,
+        port: SIGNAL_PORT
+      })
+    }
     if (msg.type === 'file') {
       // 文件消息与窗口是否存在无关，先处理以免主窗口隐藏时丢包
       handleFileMessage(msg)
@@ -902,11 +1064,12 @@ app.whenReady().then(async () => {
     }
     if (msg.type === 'signal') {
       const kind = msg.payload && msg.payload.kind
-      // 学生端的 WebRTC 握手（offer / ice / bye）交给独立观看窗口处理
+      // 学生端的 WebRTC 握手（offer / ice / bye）与老师端指令（notice / kick）
+      // 交给独立观看窗口处理；其余（request / leave / answer / viewer-status）给主窗口
       if (
         broadcastWin &&
         !broadcastWin.isDestroyed() &&
-        ['offer', 'ice', 'bye'].includes(kind)
+        ['offer', 'ice', 'bye', 'notice', 'kick'].includes(kind)
       ) {
         broadcastWin.webContents.send('lan:signal', msg)
       } else if (win) {
@@ -1043,7 +1206,13 @@ app.whenReady().then(async () => {
   })
   ipcMain.handle('db:saveSettings', (_, obj) => {
     try {
-      if (persist) persist.saveSettings(obj)
+      if (persist) {
+        persist.saveSettings(obj)
+        // 同步单会话消息保留上限，供持久化层裁剪使用
+        if (obj && obj.maxMessagesPerConv !== undefined) {
+          persist.setMaxMessages(obj.maxMessagesPerConv)
+        }
+      }
     } catch {
       /* ignore */
     }
@@ -1764,6 +1933,150 @@ ipcMain.handle('shot:cancel', () => {
     if (win) {
       win.setSkipTaskbar(true)
       win.hide()
+    }
+  })
+
+  // 观看窗口全屏状态上报（记忆到 ui_state，下次打开自动恢复）
+  ipcMain.handle('viewer:fullscreen', (_, { fullscreen } = {}) => {
+    uiState.viewerFullscreen = !!fullscreen
+    saveUiState()
+    return true
+  })
+
+  // 重置窗口位置记忆（主窗口与观看窗恢复默认尺寸并重回主显示器）
+  ipcMain.handle('window:resetBounds', () => {
+    uiState.mainBounds = null
+    uiState.viewerBounds = null
+    uiState.viewerFullscreen = false
+    saveUiState()
+    if (win && !win.isDestroyed()) {
+      const a = screen.getPrimaryDisplay().workArea
+      win.setBounds({
+        x: a.x + Math.max(0, Math.floor((a.width - 1180) / 2)),
+        y: a.y + Math.max(0, Math.floor((a.height - 760) / 2)),
+        width: Math.min(1180, a.width),
+        height: Math.min(760, a.height)
+      })
+    }
+    return true
+  })
+
+  // ===== 内置网络自检 =====
+  ipcMain.handle('diag:run', async () => {
+    try {
+      return await runDiagnostics({ discovery, signaling, self: selfInfo() })
+    } catch (e) {
+      return { ok: false, error: (e && e.message) || String(e), items: [], report: '' }
+    }
+  })
+  ipcMain.handle('diag:fix', async () => {
+    try {
+      const before = await runDiagnostics({ discovery, signaling, self: selfInfo() })
+      return await autoFix({
+        ensureFirewallRule,
+        firewallState: before.firewallState,
+        unfixableItems: before.items.filter((i) => i.fixable)
+      })
+    } catch (e) {
+      return { ok: false, actions: [], hints: [(e && e.message) || String(e)] }
+    }
+  })
+  ipcMain.handle('diag:export', async (_, report) => {
+    try {
+      return await exportReport(report)
+    } catch {
+      return null
+    }
+  })
+
+  // ===== 聊天记录导出（txt / json / csv，取自本地 SQLite 全量记录）=====
+  ipcMain.handle('chat:export', async (_, { convId, convName, format = 'txt' } = {}) => {
+    if (!persist) return null
+    try {
+      const rows = persist.exportMessages(convId || null)
+      let title = convName || '全部会话'
+      if (!convName && convId) {
+        const data = persist.load()
+        const g = (data.groups || []).find((x) => x.id === convId)
+        const c = (data.contacts || []).find((x) => x.id === convId)
+        title = (g && g.name) || (c && c.name) || convId
+      }
+      const pad = (n) => String(n).padStart(2, '0')
+      const fmtTime = (ts) => {
+        const d = new Date(ts || 0)
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+      }
+      const msgText = (m) => {
+        if (m.kind === 'sticker') return `[表情] ${m.sticker || ''}`
+        if (m.kind === 'file') {
+          const f = m.file || {}
+          return `${String(f.mime || '').startsWith('image/') ? '[图片]' : '[文件]'} ${f.name || ''}`
+        }
+        return m.text || ''
+      }
+      let content = ''
+      let ext = 'txt'
+      if (format === 'json') {
+        ext = 'json'
+        content = JSON.stringify(
+          { app: '教学伴侣', exportedAt: Date.now(), convId: convId || null, convName: title, count: rows.length, messages: rows },
+          null,
+          2
+        )
+      } else if (format === 'csv') {
+        ext = 'csv'
+        const esc = (v) => {
+          const s = String(v == null ? '' : v)
+          return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+        }
+        content =
+          '\ufeff' +
+          ['会话', '时间', '发送者', '类型', '内容'].join(',') +
+          '\n' +
+          rows
+            .map((m) =>
+              [
+                title,
+                fmtTime(m.ts),
+                m.mine ? '我' : m.fromName || m.from || '',
+                m.kind || 'text',
+                msgText(m)
+              ]
+                .map(esc)
+                .join(',')
+            )
+            .join('\n')
+      } else {
+        content =
+          [
+            '教学伴侣 · 聊天记录',
+            `会话：${title}`,
+            `导出时间：${new Date().toLocaleString()}`,
+            `消息条数：${rows.length}`,
+            '----------------------------------------'
+          ].join('\n') +
+          '\n' +
+          rows
+            .map(
+              (m) =>
+                `[${fmtTime(m.ts)}] ${m.mine ? '我' : m.fromName || '对方'}：${msgText(m)}`
+            )
+            .join('\n')
+      }
+      const safeName = String(title).replace(/[\\/:*?"<>|]/g, '_').slice(0, 40)
+      const d = new Date()
+      const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`
+      const { canceled, filePath } = await dialog.showSaveDialog({
+        title: '导出聊天记录',
+        defaultPath: join(app.getPath('downloads'), `聊天记录-${safeName}-${stamp}.${ext}`),
+        filters: [{ name: ext.toUpperCase() + ' 文件', extensions: [ext] }]
+      })
+      if (canceled || !filePath) return null
+      writeFileSync(filePath, content, 'utf8')
+      return filePath
+    } catch (e) {
+      console.error('[chat:export] 导出失败', e)
+      return null
     }
   })
 

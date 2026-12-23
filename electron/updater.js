@@ -28,7 +28,7 @@ const GH_RELEASES = 'https://github.com/lovesnsfi/teaching_partner/releases/late
 // ★ 自建源（最稳）：你之前提到有带公网 IP 的 fnos 服务器，把 Release 里的
 //   三个文件（exe / exe.blockmap / latest.yml）传上去，然后把下面这行加到
 //   数组最前面即可全网走自己的通道：
-//     { name: '自建服务器', url: 'https://你的域名/局域网沟通广播' }
+//     { name: '自建服务器', url: 'https://你的域名/教学伴侣' }
 // ============================================================================
 const UPDATE_FEEDS = [
   { name: 'ghfast 加速', url: 'https://ghfast.top/' + GH_RELEASES },

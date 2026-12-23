@@ -20,6 +20,13 @@
       </div>
     </div>
 
+    <!-- 老师端「提醒」横幅：显眼但短暂，不遮挡整屏 -->
+    <div v-if="noticeText" class="bw-notice">
+      <span class="bw-notice-icon">🔔</span>
+      <span>{{ noticeText }}</span>
+      <button class="bw-notice-close" type="button" @click="noticeText = ''">×</button>
+    </div>
+
     <!-- 画面舞台：视频按比例居中铺满，尽量放大显示老师屏幕 -->
     <div class="bw-stage">
       <video ref="videoEl" autoplay playsinline class="bw-video"></video>
@@ -48,6 +55,8 @@ const teacherName = params.get('tname') || '老师'
 const videoEl = ref(null)
 const hasStream = ref(false)
 const isFullscreen = ref(false)
+const noticeText = ref('')
+let noticeTimer = null
 
 const statusText = computed(() => (hasStream.value ? '画面已连接' : '连接中…'))
 
@@ -62,6 +71,22 @@ function toggleFullscreen() {
 
 function onFsChange() {
   isFullscreen.value = !!document.fullscreenElement
+  // 记忆全屏状态：下次打开观看窗口时自动恢复
+  try {
+    if (window.api && window.api.reportViewerState) {
+      window.api.reportViewerState({ fullscreen: isFullscreen.value })
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function showNotice(text) {
+  noticeText.value = text || '老师提醒：请认真听课'
+  if (noticeTimer) clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => {
+    noticeText.value = ''
+  }, 8000)
 }
 
 // reason: 'closed' 学生手动关窗 | 'teacher-stopped' 老师停播
@@ -94,9 +119,17 @@ onMounted(() => {
     (stream) => {
       hasStream.value = true
       if (videoEl.value) videoEl.value.srcObject = stream
+    },
+    (status) => {
+      // 把连接状态（含断开重连）回传老师端，用于观看状态面板
+      try {
+        window.api.sendSignal(teacherIp, { kind: 'viewer-status', status })
+      } catch {
+        /* ignore */
+      }
     }
   )
-  // offer / ice / bye 由主进程路由到本窗口（见 main.js 的 signaling.on('message')）
+  // offer / ice / bye / notice / kick 由主进程路由到本窗口（见 main.js）
   window.api.onSignal((msg) => {
     const payload = msg && msg.payload
     if (!payload || !payload.kind) return
@@ -104,6 +137,13 @@ onMounted(() => {
       receiver.handleOffer(msg.from, msg._from, payload.sdp)
     } else if (payload.kind === 'ice') {
       receiver.handleIce(payload.candidate)
+    } else if (payload.kind === 'notice') {
+      showNotice(payload.text)
+    } else if (payload.kind === 'kick') {
+      // 老师主动断开本学生的观看
+      showNotice('老师已结束你的观看')
+      hasStream.value = false
+      setTimeout(() => close('kicked'), 600)
     } else if (payload.kind === 'bye') {
       // 老师停止广播：关闭本窗口
       hasStream.value = false
@@ -122,6 +162,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', onFsChange)
+  if (noticeTimer) clearTimeout(noticeTimer)
   notifyLeave()
   if (receiver) {
     receiver.stop()
@@ -198,6 +239,31 @@ onBeforeUnmount(() => {
 }
 .bw-btn :deep(.el-icon) {
   font-size: 16px;
+}
+.bw-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  background: #fef3c7;
+  color: #92400e;
+  border-bottom: 1px solid #fcd34d;
+  font-size: 13px;
+  font-weight: 600;
+  flex: none;
+}
+.bw-notice-icon {
+  font-size: 16px;
+}
+.bw-notice-close {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: #92400e;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
 }
 .bw-stage {
   position: relative;

@@ -1,6 +1,33 @@
 import { join } from 'node:path'
 
+// 单会话消息保留上限：默认 400，可在设置页调整（0 表示不限制）
 const MAX_PER_CONV = 400
+const ALLOWED_LIMITS = [100, 200, 400, 1000, 2000, 5000, 0]
+
+function safeParse(s, fallback) {
+  try {
+    return s ? JSON.parse(s) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+// 读取某个 kv 键（供窗口位置等 UI 状态使用）
+function getKV(db, key, fallback = null) {
+  try {
+    const row = db.get('SELECT value FROM kv WHERE key = ?', [key])
+    return row ? safeParse(row.value, fallback) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+function setKV(db, key, obj) {
+  db.run('INSERT OR REPLACE INTO kv(key, value) VALUES(?, ?)', [
+    key,
+    JSON.stringify(obj)
+  ])
+}
 
 // 建表语句逐条执行
 const DDL = [
@@ -39,14 +66,6 @@ const CONTACT_COLUMNS = [
   { name: 'port', type: 'INTEGER' },
   { name: 'role', type: 'TEXT' }
 ]
-
-function safeParse(s, fallback) {
-  try {
-    return s ? JSON.parse(s) : fallback
-  } catch {
-    return fallback
-  }
-}
 
 // node-sqlite3-wasm 的 run/get/all 都能直接接受数组参数，这里统一把
 // null/undefined 归一化为空数组，避免驱动对 undefined 的处理差异
@@ -237,20 +256,65 @@ export async function createPersistence(userDataDir) {
           m.sending ? 1 : 0
         ])
       )
-      // 单会话条数上限，超出删最旧
-      const row = db.get('SELECT COUNT(*) AS c FROM messages WHERE convId = ?', [
-        m.convId
-      ])
-      const c = row ? row.c : 0
-      if (c > MAX_PER_CONV) {
-        db.run(
-          `DELETE FROM messages
-           WHERE convId = ? AND id IN (
-             SELECT id FROM messages WHERE convId = ? ORDER BY id ASC LIMIT ?
-           )`,
-          [m.convId, m.convId, c - MAX_PER_CONV]
-        )
+      // 单会话条数上限（可在设置页调整，0 表示不限），超出删最旧
+      const limit = this.getMaxMessages()
+      if (limit > 0) {
+        const row = db.get('SELECT COUNT(*) AS c FROM messages WHERE convId = ?', [
+          m.convId
+        ])
+        const c = row ? row.c : 0
+        if (c > limit) {
+          db.run(
+            `DELETE FROM messages
+             WHERE convId = ? AND id IN (
+               SELECT id FROM messages WHERE convId = ? ORDER BY id ASC LIMIT ?
+             )`,
+            [m.convId, m.convId, c - limit]
+          )
+        }
       }
+    },
+
+    getMaxMessages() {
+      const v = Number(getKV(db, 'maxMessagesPerConv', MAX_PER_CONV))
+      return ALLOWED_LIMITS.includes(v) ? v : MAX_PER_CONV
+    },
+
+    setMaxMessages(limit) {
+      const v = Number(limit)
+      if (!ALLOWED_LIMITS.includes(v)) return false
+      setKV(db, 'maxMessagesPerConv', v)
+      return true
+    },
+
+    getKV(key, fallback) {
+      return getKV(db, key, fallback)
+    },
+
+    setKV(key, value) {
+      setKV(db, key, value)
+    },
+
+    // 导出用：按会话取全量消息（不受内存窗口与条数上限影响），null/undefined 表示全部
+    exportMessages(convId) {
+      const rows = convId
+        ? db.all('SELECT * FROM messages WHERE convId = ? ORDER BY id ASC', [convId])
+        : db.all('SELECT * FROM messages ORDER BY id ASC')
+      return rows.map((r) =>
+        normalizeFileMsg({
+          convId: r.convId,
+          from: r.fromId,
+          fromName: r.fromName,
+          fromAvatar: r.fromAvatar || '',
+          ts: r.ts,
+          mine: !!r.mine,
+          kind: r.kind,
+          text: r.text || undefined,
+          sticker: r.sticker || undefined,
+          fileId: r.fileId || undefined,
+          file: r.fileJson ? safeParse(r.fileJson, null) : undefined
+        })
+      )
     },
 
     updateMessage(p) {

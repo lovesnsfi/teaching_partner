@@ -4,6 +4,8 @@
     :title="title"
     width="440px"
     :close-on-click-modal="false"
+    :show-close="!isDownloading"
+    :close-on-press-escape="!isDownloading"
     @update:model-value="$emit('update:visible', $event)"
   >
     <div class="text-[13px] text-slate-600 leading-relaxed">
@@ -80,15 +82,15 @@
       <template v-else-if="channel === 'update-downloaded'">
         <el-button @click="$emit('update:visible', false)">稍后</el-button>
         <el-button type="primary" @click="$emit('install')">
-          关闭程序并更新
+          立即更新
         </el-button>
       </template>
-      <template v-else>
-        <el-button @click="$emit('update:visible', false)">关闭</el-button>
+      <template v-else-if="channel === 'update-available' || channel === 'download-progress'">
         <el-button type="primary" @click="$emit('background')">
           后台下载
         </el-button>
       </template>
+      <!-- channel === 'checking' 等中间态：暂无操作按钮 -->
     </template>
   </el-dialog>
 </template>
@@ -134,6 +136,12 @@ const title = computed(() => {
     default:
       return '软件更新'
   }
+})
+
+// 正在下载（发现新版本 / 下载中）时，标题栏的关闭叉与 ESC 都禁用，
+// 强制用户必须选择「后台下载」来关闭弹窗（否则弹窗无法被随意关掉而漏掉更新）。
+const isDownloading = computed(() => {
+  return props.channel === 'update-available' || props.channel === 'download-progress'
 })
 
 function formatSize(bytes) {

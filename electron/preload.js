@@ -98,6 +98,15 @@ const api = {
   windowMinimize: () => ipcRenderer.send('window:minimize'),
   windowMaximize: () => ipcRenderer.send('window:maximize'),
   windowClose: () => ipcRenderer.send('window:close'),
+  // 内置网络自检：运行检测 / 一键修复 / 导出诊断报告
+  diagRun: () => ipcRenderer.invoke('diag:run'),
+  diagFix: () => ipcRenderer.invoke('diag:fix'),
+  diagExport: (report) => ipcRenderer.invoke('diag:export', report),
+  // 聊天记录导出（txt / json / csv）
+  exportChat: (spec) => ipcRenderer.invoke('chat:export', spec),
+  // 观看窗口全屏状态记忆 / 重置窗口位置记忆
+  reportViewerState: (state) => ipcRenderer.invoke('viewer:fullscreen', state),
+  windowResetBounds: () => ipcRenderer.invoke('window:resetBounds'),
   // 订阅类
   onDevices: (cb) => ipcRenderer.on('lan:devices', (_e, list) => cb(list)),
   // 主动拉取当前已发现设备列表（init 时消除监听器注册时序导致的漏存）

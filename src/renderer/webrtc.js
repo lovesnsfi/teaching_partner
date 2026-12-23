@@ -60,16 +60,21 @@ function plainCandidate(c) {
 
 // 老师端广播器
 export class TeacherBroadcaster {
-  constructor(sendSignal) {
+  constructor(sendSignal, onPeersUpdate) {
     this.sendSignal = sendSignal
+    this.onPeersUpdate = onPeersUpdate || null
     this.stream = null
-    this.peers = new Map() // studentId -> { pc }
+    this.peers = new Map() // studentId -> { pc, student, stats, ... }
     this.maxBitrate = BROADCAST_QUALITY.hd.maxBitrate
+    this._statsTimer = null
   }
 
   start(stream, maxBitrate) {
     this.stream = stream
     if (maxBitrate) this.maxBitrate = maxBitrate
+    // 每 2 秒轮询一次每条 PeerConnection 的统计，用于老师端观看状态面板
+    this._startStats()
+    this._emitPeers()
   }
 
   addStudent(student) {
@@ -81,7 +86,26 @@ export class TeacherBroadcaster {
     this.stream.getTracks().forEach((t) => pc.addTrack(t, this.stream))
     // 限制视频编码码率：这是决定带宽占用与延迟的关键
     this._applyBitrateToPc(pc)
-    const peer = { pc, pendingIce: [], remoteSet: false }
+    const peer = {
+      pc,
+      student: { ...student },
+      pendingIce: [],
+      remoteSet: false,
+      connectedAt: Date.now(),
+      viewerStatus: '', // 学生端主动上报的状态（reconnecting 等）
+      stats: {
+        status: 'connecting',
+        quality: 'unknown',
+        fps: 0,
+        rtt: 0,
+        lost: 0,
+        freezeCount: 0,
+        stalled: false
+      },
+      _prevFrames: 0,
+      _prevFreeze: 0,
+      _prevAt: Date.now()
+    }
     pc.onicecandidate = (e) => {
       if (e.candidate) {
         this.sendSignal(student.ip, {
@@ -91,11 +115,14 @@ export class TeacherBroadcaster {
       }
     }
     pc.onconnectionstatechange = () => {
+      this._refreshPeerStatus(peer)
+      this._emitPeers()
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
         this.removeStudent(student.id)
       }
     }
     this.peers.set(student.id, peer)
+    this._emitPeers()
 
     pc.createOffer()
       .then((offer) => pc.setLocalDescription(offer))
@@ -106,6 +133,164 @@ export class TeacherBroadcaster {
         })
       })
       .catch((err) => console.error('[broadcast] offer error', err))
+  }
+
+  // 学生端上报的观看连接状态（如 ICE 断开重连）
+  setViewerStatus(id, status) {
+    const peer = this.peers.get(id)
+    if (!peer) return
+    peer.viewerStatus = status || ''
+    if (status === 'reconnecting') peer.connectedAt = peer.connectedAt || Date.now()
+    this._refreshPeerStatus(peer)
+    this._emitPeers()
+  }
+
+  // 老师端「提醒」：给学生观看窗发一条显眼提示
+  notifyStudent(id, text) {
+    const peer = this.peers.get(id)
+    if (!peer || !peer.student.ip) return false
+    this.sendSignal(peer.student.ip, {
+      kind: 'notice',
+      text: text || '老师提醒：请认真听课'
+    })
+    return true
+  }
+
+  // 老师端「断开」：先通知学生关窗，再清理本端 PeerConnection
+  kickStudent(id) {
+    const peer = this.peers.get(id)
+    if (!peer) return false
+    if (peer.student.ip) {
+      this.sendSignal(peer.student.ip, { kind: 'kick' })
+    }
+    this.removeStudent(id)
+    return true
+  }
+
+  // ===== 观看状态统计 =====
+  _startStats() {
+    if (this._statsTimer) return
+    this._statsTimer = setInterval(() => {
+      let changed = false
+      for (const peer of this.peers.values()) {
+        if (this._pollPeerStats(peer)) changed = true
+      }
+      if (changed) this._emitPeers()
+    }, 2000)
+  }
+
+  _stopStats() {
+    if (this._statsTimer) {
+      clearInterval(this._statsTimer)
+      this._statsTimer = null
+    }
+  }
+
+  async _pollPeerStats(peer) {
+    if (!peer || !peer.pc || peer.pc.connectionState === 'closed') return false
+    const st = peer.stats
+    const prevStatus = st.status
+    const prevQuality = st.quality
+    const prevFps = st.fps
+    const prevRtt = st.rtt
+    const prevStalled = st.stalled
+    const prevFreeze = st.freezeCount
+    try {
+      const report = await peer.pc.getStats()
+      let framesEncoded = 0
+      let fps = 0
+      let freezeCount = 0
+      let rtt = 0
+      let packetsLost = 0
+      let packetsReceived = 0
+      report.forEach((item) => {
+        if (item.type === 'outbound-rtp' && item.kind === 'video') {
+          framesEncoded = item.framesEncoded || 0
+          fps = item.framesPerSecond || 0
+          freezeCount = item.freezeCount || 0
+        } else if (item.type === 'remote-inbound-rtp') {
+          rtt = (item.roundTripTime || 0) * 1000
+          packetsLost = item.packetsLost || 0
+          packetsReceived = item.packetsReceived || 0
+        } else if (item.type === 'candidate-pair' && item.nominated && !rtt) {
+          rtt = (item.currentRoundTripTime || 0) * 1000
+        }
+      })
+      const now = Date.now()
+      const dt = Math.max(1, now - peer._prevAt)
+      // 用帧数增量估算实际帧率：某些环境下 framesPerSecond 会滞后或为 0
+      const deltaFrames = Math.max(0, framesEncoded - peer._prevFrames)
+      const realFps = Math.round((deltaFrames * 1000) / dt)
+      const deltaFreeze = Math.max(0, freezeCount - peer._prevFreeze)
+      peer._prevFrames = framesEncoded
+      peer._prevFreeze = freezeCount
+      peer._prevAt = now
+      st.fps = fps || realFps
+      st.rtt = Math.round(rtt)
+      st.lost = packetsLost
+      st.freezeCount = freezeCount
+      // 超过 4 秒没有新帧 → 判定为画面停滞（卡顿）
+      st.stalled = deltaFrames === 0 && dt >= 4000 && peer.pc.connectionState === 'connected'
+      this._refreshPeerStatus(peer)
+      // 依据延迟 / 丢包 / 帧率 / 冻结次数综合给出连接质量
+      const lossRatio = packetsLost / Math.max(1, packetsLost + packetsReceived)
+      if (
+        st.status !== 'connected' ||
+        st.stalled ||
+        deltaFreeze > 0 ||
+        st.fps < 10 ||
+        st.rtt > 300 ||
+        lossRatio > 0.05
+      ) {
+        st.quality = 'poor'
+      } else if (st.fps < 22 || st.rtt > 150 || lossRatio > 0.02) {
+        st.quality = 'fair'
+      } else {
+        st.quality = 'good'
+      }
+    } catch {
+      /* 统计失败不影响推流 */
+    }
+    return (
+      prevStatus !== st.status ||
+      prevQuality !== st.quality ||
+      prevFps !== st.fps ||
+      prevRtt !== st.rtt ||
+      prevStalled !== st.stalled ||
+      prevFreeze !== st.freezeCount
+    )
+  }
+
+  _refreshPeerStatus(peer) {
+    const cs = peer.pc.connectionState
+    const ice = peer.pc.iceConnectionState
+    if (cs === 'connected' || cs === 'completed' || ice === 'connected' || ice === 'completed') {
+      peer.stats.status = peer.viewerStatus === 'reconnecting' ? 'reconnecting' : 'connected'
+    } else if (cs === 'failed' || cs === 'closed' || ice === 'failed' || ice === 'closed') {
+      peer.stats.status = 'failed'
+    } else if (cs === 'disconnected' || ice === 'disconnected') {
+      peer.stats.status = 'reconnecting'
+    } else {
+      peer.stats.status = 'connecting'
+    }
+  }
+
+  // 把当前所有学生连接整理成可渲染的普通对象推给 store
+  _emitPeers() {
+    if (!this.onPeersUpdate) return
+    try {
+      this.onPeersUpdate(
+        [...this.peers.values()].map((p) => ({
+          id: p.student.id,
+          name: p.student.name || '学生',
+          ip: p.student.ip || '',
+          connectedAt: p.connectedAt,
+          ...p.stats
+        }))
+      )
+    } catch {
+      /* ignore */
+    }
   }
 
   // 对单条连接设置视频码率上限。
@@ -208,10 +393,12 @@ export class TeacherBroadcaster {
         /* ignore */
       }
       this.peers.delete(id)
+      this._emitPeers()
     }
   }
 
   stop() {
+    this._stopStats()
     for (const { pc } of this.peers.values()) {
       try {
         pc.close()
@@ -220,6 +407,7 @@ export class TeacherBroadcaster {
       }
     }
     this.peers.clear()
+    this._emitPeers()
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop())
       this.stream = null
@@ -229,9 +417,10 @@ export class TeacherBroadcaster {
 
 // 学生端接收器
 export class StudentReceiver {
-  constructor(sendSignal, onStream) {
+  constructor(sendSignal, onStream, onStatus) {
     this.sendSignal = sendSignal
     this.onStream = onStream
+    this.onStatus = onStatus || null
     this.pc = null
     this.teacherIp = null
     this.teacherId = null
@@ -254,6 +443,18 @@ export class StudentReceiver {
           kind: 'ice',
           candidate: plainCandidate(e.candidate)
         })
+      }
+    }
+    // 把连接状态（尤其是断开重连）同步给老师端，让观看状态面板能即时反映
+    this.pc.onconnectionstatechange = () => {
+      const cs = this.pc.connectionState
+      if (this.onStatus) {
+        this.onStatus(
+          cs === 'disconnected' || cs === 'failed' ? 'reconnecting' : cs
+        )
+      }
+      if (this.onStatus && (cs === 'connected' || cs === 'completed')) {
+        this.onStatus('connected')
       }
     }
     this.pc

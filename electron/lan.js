@@ -92,6 +92,20 @@ export class LanDiscovery extends EventEmitter {
     this.self = self // { id, name, port, role, avatar }
     this.devices = new Map() // id -> { id, name, ip, port, role, avatar, lastSeen }
     this.bindIp = getSelectedIp() || '0.0.0.0'
+    // 发现包收发计数（网络自检页读取）
+    this.stats = {
+      sent: 0,
+      received: 0,
+      helloReceived: 0,
+      byeReceived: 0,
+      errors: 0,
+      startedAt: Date.now(),
+      lastSentAt: 0,
+      lastReceivedAt: 0
+    }
+    this.on('error', () => {
+      this.stats.errors++
+    })
     this._start()
   }
 
@@ -141,12 +155,23 @@ export class LanDiscovery extends EventEmitter {
         avatar: this.self.avatar || ''
       })
     )
-    const target = this.bindIp && this.bindIp !== '0.0.0.0'
-      ? getBroadcastFor(this.bindIp)
-      : '255.255.255.255'
-    this.socket.send(payload, 0, payload.length, DISCOVERY_PORT, target, (err) => {
-      if (err) this.emit('error', err)
-    })
+    // 发送目标：定向广播（选中特定网卡时）+ 受限广播 255.255.255.255 双发。
+    // 双发可消除「一端选了网卡、另一端没选 / 两端网卡不在同一子网」导致的单向看不见：
+    // 受限广播能跨本机所有网卡送达同网段其他主机，提高发现成功率。
+    const targets = []
+    if (this.bindIp && this.bindIp !== '0.0.0.0') {
+      targets.push(getBroadcastFor(this.bindIp))
+    }
+    targets.push('255.255.255.255')
+    for (const target of targets) {
+      this.socket.send(payload, 0, payload.length, DISCOVERY_PORT, target, (err) => {
+        if (err) this.emit('error', err)
+        else {
+          this.stats.sent++
+          this.stats.lastSentAt = Date.now()
+        }
+      })
+    }
   }
 
   _onMessage(msg, rinfo) {
@@ -158,6 +183,9 @@ export class LanDiscovery extends EventEmitter {
     }
     if (!data || !data.id) return
     if (data.id === this.self.id) return
+    this.stats.received++
+    this.stats.lastReceivedAt = Date.now()
+    if (data.type === 'bye') this.stats.byeReceived++
 
     // 对方主动告别（正常退出）：立刻置为离线，不用干等 12s 心跳超时。
     // 这是「一方退出，其他电脑马上显示离线」的关键。
@@ -169,6 +197,7 @@ export class LanDiscovery extends EventEmitter {
     }
 
     if (data.type !== 'hello') return
+    this.stats.helloReceived++
 
     const ip = rinfo.address
     const host = data.host || ''
@@ -203,6 +232,20 @@ export class LanDiscovery extends EventEmitter {
         this.emit('update', this.list())
       }
     }
+
+    // 收到对端 hello：通知上层（main.js）通过 TCP 41235 反向推一条「我在线」给对端。
+    // 这解决了「单向发现」：若本机 UDP 入站被防火墙挡、对端收不到我的 UDP hello，
+    // 但对端能收到我的 UDP（即它已发现我），就会反过来用 TCP 把这台电脑的 IP 推给我，
+    // 我据此把对端标为在线、并在 devices 里拿到 IP 以便回消息。无需防火墙、无需先发消息。
+    this.emit('peer-seen', {
+      id: data.id,
+      ip,
+      name: data.name,
+      host,
+      port: data.port,
+      role: data.role,
+      avatar: data.avatar || ''
+    })
   }
 
   // 广播下线通告：告诉所有邻居「我走了」，让它们立即把我标为离线
@@ -216,10 +259,10 @@ export class LanDiscovery extends EventEmitter {
     if (!sock || this._byeSent) return finish()
     this._byeSent = true
     const payload = Buffer.from(JSON.stringify({ type: 'bye', id: this.self.id }))
-    const target =
+    const targets =
       this.bindIp && this.bindIp !== '0.0.0.0'
-        ? getBroadcastFor(this.bindIp)
-        : '255.255.255.255'
+        ? [getBroadcastFor(this.bindIp), '255.255.255.255']
+        : ['255.255.255.255']
     let sent = 0
     const sendOnce = () => {
       // 补发到点或 socket 已不可用时停止
@@ -230,10 +273,12 @@ export class LanDiscovery extends EventEmitter {
           0,
           payload.length,
           DISCOVERY_PORT,
-          target,
+          targets[sent % targets.length],
           (err) => {
             if (err) return finish()
             sent++
+            this.stats.sent++
+            this.stats.lastSentAt = Date.now()
             if (sent < BYE_REPEAT) {
               setTimeout(sendOnce, BYE_INTERVAL)
             } else {
@@ -246,6 +291,46 @@ export class LanDiscovery extends EventEmitter {
       }
     }
     sendOnce()
+  }
+
+  // 通过 TCP 信令连接「反推」对端在线与其 IP。
+  // 即便 UDP 发现被防火墙挡住（Windows 在 Public 网络配置下默认拦截入站，
+  // 而文件/聊天走的是 TCP 41235 已被放行），只要对方主动连过本机
+  // （发消息 / 文件 / WebRTC 信令），本机就能学到它的 IP，
+  // 从而能把对方标记为在线、并在 devices 中拿到 IP 以便回消息。
+  // 这是 UDP 发现失败时的兜底，保证「对方发过消息后我这边就能看到他在线并回复」。
+  notePeer({ id, ip, name, avatar, host, port, role }) {
+    if (!id || !ip || id === this.self.id) return
+    const now = Date.now()
+    const existing = this.devices.get(id)
+    const defaultPort = 41235
+    if (!existing) {
+      this.devices.set(id, {
+        id,
+        name: name || '',
+        host: host || '',
+        ip,
+        port: port || defaultPort,
+        role: role || 'user',
+        avatar: avatar || '',
+        lastSeen: now
+      })
+      this.emit('update', this.list())
+    } else {
+      const changed =
+        existing.ip !== ip ||
+        (!existing.name && name) ||
+        (!existing.avatar && avatar) ||
+        (!existing.host && host)
+      existing.ip = ip
+      if (name) existing.name = name
+      if (avatar) existing.avatar = avatar
+      if (host) existing.host = host
+      if (port) existing.port = port
+      if (role) existing.role = role
+      existing.lastSeen = now
+      if (changed) this.emit('update', this.list())
+    }
   }
 
   _purge() {
@@ -262,6 +347,17 @@ export class LanDiscovery extends EventEmitter {
 
   list() {
     return [...this.devices.values()]
+  }
+
+  // 网络自检页使用的发现层统计快照
+  getStats() {
+    return {
+      ...this.stats,
+      boundIp: this.bindIp,
+      port: DISCOVERY_PORT,
+      onlineDevices: this.devices.size,
+      uptimeSec: Math.floor((Date.now() - this.stats.startedAt) / 1000)
+    }
   }
 
   // 切换网卡：清空已发现设备，重新绑定到新 IP

@@ -44,6 +44,10 @@
             <el-icon><VideoCamera /></el-icon>
             <span>录屏</span>
           </el-menu-item>
+          <el-menu-item index="chat">
+            <el-icon><ChatRound /></el-icon>
+            <span>聊天与窗口</span>
+          </el-menu-item>
           <el-menu-item index="notify">
             <el-icon><Bell /></el-icon>
             <span>通知</span>
@@ -172,6 +176,18 @@
             <p v-if="!interfaces.length" class="text-slate-400 text-[13px]">
               未检测到可用网卡。
             </p>
+
+            <div class="mt-5 pt-4 border-t border-slate-100">
+              <div class="text-[13px] font-semibold text-slate-500 mb-2">
+                网络诊断
+              </div>
+              <p class="text-[12px] text-slate-400 leading-relaxed mb-3">
+                看不到同事 / 发不出消息时，可运行内置自检检查端口占用、防火墙规则、网卡与发现包收发情况。
+              </p>
+              <el-button size="small" type="primary" plain @click="emit('open-diagnostics')">
+                <el-icon class="mr-1"><Odometer /></el-icon>打开网络自检
+              </el-button>
+            </div>
           </div>
 
           <!-- ============ 屏幕广播 ============ -->
@@ -390,13 +406,56 @@
               <div
                 class="flex-1 min-w-0 text-[12px] text-slate-500 break-all bg-slate-50 border border-slate-200 rounded-lg px-3 py-2"
               >
-                {{ store.recorder.saveDir || '视频 / 局域网沟通广播' }}
+                {{ store.recorder.saveDir || '视频 / 教学伴侣' }}
               </div>
               <el-button @click="chooseFolder">选择</el-button>
             </div>
             <p class="text-[12px] text-slate-400 mt-2 leading-relaxed">
-              留空则保存到系统「视频」目录下的「局域网沟通广播」文件夹。
+              留空则保存到系统「视频」目录下的「教学伴侣」文件夹。
             </p>
+          </div>
+
+          <!-- ============ 聊天与窗口 ============ -->
+          <div v-else-if="activeTab === 'chat'">
+            <div class="mb-4">
+              <div class="text-[15px] font-semibold text-slate-800">聊天与窗口</div>
+              <p class="text-[12px] text-slate-400 mt-0.5 leading-relaxed">
+                聊天记录保留容量、窗口在多显示器中的位置记忆。
+              </p>
+            </div>
+
+            <div class="text-[13px] font-semibold text-slate-500 mb-2">
+              单会话消息保留上限
+            </div>
+            <el-select v-model="draftMaxMessages" class="w-full">
+              <el-option label="200 条" :value="200" />
+              <el-option label="400 条（默认）" :value="400" />
+              <el-option label="1000 条" :value="1000" />
+              <el-option label="2000 条" :value="2000" />
+              <el-option label="5000 条" :value="5000" />
+              <el-option label="不限制（注意磁盘占用）" :value="0" />
+            </el-select>
+            <p class="text-[12px] text-slate-400 mt-2 leading-relaxed">
+              超出上限时自动清理该会话最早的消息。调整仅影响之后的新消息，已清理的历史无法恢复；
+              重要会话可在聊天界面点「导出」留存 TXT / JSON / CSV。
+            </p>
+
+            <div class="text-[13px] font-semibold text-slate-500 mt-6 mb-2">
+              多显示器与观看窗记忆
+            </div>
+            <div
+              class="flex items-center justify-between p-3 rounded-xl border border-slate-200"
+            >
+              <div class="pr-4">
+                <div class="font-medium text-slate-800 text-[13px]">
+                  自动记住窗口位置与全屏状态
+                </div>
+                <div class="text-[12px] text-slate-400">
+                  重启后恢复主窗口与广播观看窗所在的显示器、位置和尺寸；若显示器已断开则自动回退到主屏
+                </div>
+              </div>
+              <el-button size="small" @click="resetWindowBounds">重置位置</el-button>
+            </div>
           </div>
 
           <!-- ============ 通知 ============ -->
@@ -420,6 +479,43 @@
                 </div>
               </div>
               <el-switch v-model="draftPlaySound" />
+            </div>
+
+            <div class="text-[13px] font-semibold text-slate-500 mt-5 mb-2">
+              消息免打扰时段
+            </div>
+            <div class="p-3 rounded-xl border border-slate-200 space-y-3">
+              <div class="flex items-center justify-between">
+                <div class="pr-4">
+                  <div class="font-medium text-slate-800 text-[13px]">
+                    启用免打扰
+                  </div>
+                  <div class="text-[12px] text-slate-400">
+                    时段内不播放提示音，但仍记录未读红点
+                  </div>
+                </div>
+                <el-switch v-model="draftQuiet.enabled" />
+              </div>
+              <div class="flex items-center gap-2" :class="{ 'opacity-50 pointer-events-none': !draftQuiet.enabled }">
+                <el-time-picker
+                  v-model="draftQuiet.start"
+                  value-format="HH:mm"
+                  format="HH:mm"
+                  placeholder="开始时间"
+                  class="flex-1 min-w-0"
+                />
+                <span class="text-slate-400 text-[13px]">至</span>
+                <el-time-picker
+                  v-model="draftQuiet.end"
+                  value-format="HH:mm"
+                  format="HH:mm"
+                  placeholder="结束时间"
+                  class="flex-1 min-w-0"
+                />
+              </div>
+              <p class="text-[12px] text-slate-400 leading-relaxed">
+                支持跨午夜（如 22:00 至 08:00）；起止时间相同表示全天静音。
+              </p>
             </div>
           </div>
 
@@ -485,12 +581,13 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import { ElMessage } from 'element-plus'
 import { useStore } from '../store/index.js'
 import { avatarList, loadAvatars } from '../avatars.js'
 import { BROADCAST_QUALITY, BROADCAST_FPS } from '../webrtc.js'
 import Avatar from './Avatar.vue'
 
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'open-diagnostics'])
 const store = useStore()
 
 // 左侧类别导航（key 与右侧面板一一对应）
@@ -500,6 +597,8 @@ const draftName = ref(store.self.name || '')
 const draftAvatar = ref(store.self.avatar || '')
 const draftInterface = ref(store.selectedInterface || 'auto')
 const draftPlaySound = ref(store.playSound !== false)
+const draftMaxMessages = ref(store.maxMessagesPerConv)
+const draftQuiet = ref({ ...store.quietHours })
 const draftQuality = ref(store.broadcastQuality || 'hd')
 const draftFps = ref(store.broadcastFps || 30)
 const draftRes = computed({
@@ -538,6 +637,12 @@ onMounted(async () => {
 
 async function checkUpdate() {
   if (!window.api || !window.api.checkForUpdates) return
+  // 若正在下载或已下载完成：直接重新打开更新弹窗，无需重新发起检查
+  if (store.shouldReshowUpdateDialog && store.shouldReshowUpdateDialog()) {
+    store.reopenUpdateDialog()
+    emit('close')
+    return
+  }
   checking.value = true
   try {
     await window.api.checkForUpdates()
@@ -614,12 +719,27 @@ async function chooseFolder() {
   }
 }
 
+async function resetWindowBounds() {
+  try {
+    await window.api.windowResetBounds()
+    ElMessage.success('已重置窗口位置，主窗口与观看窗将恢复默认尺寸')
+  } catch {
+    /* ignore */
+  }
+}
+
 async function save() {
   const name = draftName.value.trim()
   if (name) await store.setName(name)
   await store.setAvatar(draftAvatar.value)
   await store.setInterface(draftInterface.value)
   store.setPlaySound(draftPlaySound.value)
+  store.setMaxMessages(draftMaxMessages.value)
+  store.setQuietHours({
+    enabled: !!draftQuiet.value.enabled,
+    start: draftQuiet.value.start || '22:00',
+    end: draftQuiet.value.end || '08:00'
+  })
   try {
     await store.setBroadcastProfile({
       quality: draftQuality.value,

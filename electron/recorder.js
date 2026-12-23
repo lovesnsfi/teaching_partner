@@ -649,7 +649,7 @@ export async function startRecording(opts = {}) {
   const baseDir =
     o.saveDir && existsSync(o.saveDir)
       ? o.saveDir
-      : join(os.homedir(), 'Videos', '局域网沟通广播')
+      : join(os.homedir(), 'Videos', '教学伴侣')
   await mkdir(baseDir, { recursive: true }).catch(() => {})
   const ts = new Date()
   const p2 = (n) => String(n).padStart(2, '0')

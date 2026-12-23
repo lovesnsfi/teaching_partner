@@ -38,7 +38,7 @@
   },
   "build": {
     "appId": "com.lan.chat.broadcast",
-    "productName": "局域网沟通广播",
+    "productName": "教学伴侣",
     "icon": "assets/ico/app.ico",
     "directories": {
       "output": "dist"

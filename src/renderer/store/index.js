@@ -40,7 +40,8 @@ function makeSendSignal() {
   return (ip, payload) => window.api.sendSignal(ip, payload)
 }
 
-const MAX_MSG_PER_CONV = 400
+// 默认单会话消息保留上限（用户可在设置页调整，0 表示不限）
+const DEFAULT_MAX_MSG_PER_CONV = 400
 
 export const useStore = defineStore('app', {
   state: () => {
@@ -49,6 +50,10 @@ export const useStore = defineStore('app', {
       selectedInterface: 'auto',
       playSound: true, // 新消息提示音，默认开启（持久化于本地存储）
       soundUri: null, // 提示音 data URI，init 时从主进程加载
+      // 消息免打扰时段（仍记录未读，但不播放提示音）
+      quietHours: { enabled: false, start: '22:00', end: '08:00' },
+      // 单会话消息保留上限（100/200/400/1000/2000/5000/0，0=不限）
+      maxMessagesPerConv: DEFAULT_MAX_MSG_PER_CONV,
       devices: [],
       // 联系人：持久化的全量列表（含离线联系人在内，凡上线过的都会出现）。
       // 与 devices（仅当前在线的临时列表）不同，contacts 跨重启保留。
@@ -70,6 +75,9 @@ export const useStore = defineStore('app', {
         viewerOpen: false,
         invitingTeachers: [],
         studentCount: 0,
+        // 老师端观看状态面板：正在观看的学生列表（由 TeacherBroadcaster 的 stats 推送）
+        viewers: [],
+        startedAt: 0, // 本次开播时间戳，用于展示广播时长
         sourceId: null // 当前正在采集的源，广播中切画质/帧率需要复用它
       },
       sources: [],
@@ -85,7 +93,7 @@ export const useStore = defineStore('app', {
         systemAudio: true, // 采集系统声音（走 ffmpeg wasapi loopback，比桌面采集器可靠）
         camera: true, // 叠加摄像头画中画
         cameraSize: 'small', // small | large
-        saveDir: '', // 空 = 视频目录/局域网沟通广播
+        saveDir: '', // 空 = 视频目录/教学伴侣
         encoder: 'auto', // auto | libx264 | h264_nvenc
         micDevice: '', // 麦克风设备名（空=自动选第一个输入设备）
         systemDevice: '', // 系统声音设备名（空=自动选第一个 wasapi 设备）
@@ -98,7 +106,19 @@ export const useStore = defineStore('app', {
       recorderTimer: '00:00',
       recorderBusy: false,
       recorderLastFile: '',
-      status: 'init'
+      status: 'init',
+      // 自动更新状态（主进程经 preload 推送的 updater:event 驱动）。
+      // 集中放在 store，方便左侧工具栏进度环（App.vue）与设置页「检查更新」（SettingsModal）共享。
+      update: {
+        visible: false, // 全局更新弹窗是否可见
+        channel: '', // 当前事件 channel：update-available / download-progress / update-downloaded ...
+        data: {}, // 事件附带数据（version / percent / releaseNotes / feed ...）
+        bgDownload: false, // 用户点了「后台下载」：进度不再反复弹窗，改由工具栏圆环展示
+        downloading: false, // 正在下载
+        downloaded: false, // 已下载完成、可安装
+        percent: 0, // 下载进度（工具栏圆环用，0~100）
+        reopened: false // 用户手动在设置/工具栏重新打开过弹窗：下载进度事件不再自动隐藏它
+      }
     }
   },
   getters: {
@@ -176,6 +196,8 @@ export const useStore = defineStore('app', {
       try {
         window.api.dbSaveSettings({
           playSound: this.playSound,
+          quietHours: { ...this.quietHours },
+          maxMessagesPerConv: this.maxMessagesPerConv,
           avatar: this.self.avatar,
           name: this.self.name,
           selectedInterface: this.selectedInterface,
@@ -363,7 +385,8 @@ export const useStore = defineStore('app', {
     _appendMsg(convId, msg) {
       const arr = this.messages[convId] || (this.messages[convId] = [])
       arr.push(msg)
-      if (arr.length > MAX_MSG_PER_CONV) arr.splice(0, arr.length - MAX_MSG_PER_CONV)
+      const limit = Number(this.maxMessagesPerConv)
+      if (limit > 0 && arr.length > limit) arr.splice(0, arr.length - limit)
       try {
         window.api.dbAppendMessage({ ...msg, convId })
       } catch {
@@ -546,6 +569,16 @@ export const useStore = defineStore('app', {
       this.self = await window.api.getSelf()
       // 本地 UI 状态
       if (typeof s.playSound === 'boolean') this.playSound = s.playSound
+      if (s.quietHours && typeof s.quietHours === 'object') {
+        this.quietHours = {
+          enabled: !!s.quietHours.enabled,
+          start: /^\d{2}:\d{2}$/.test(s.quietHours.start) ? s.quietHours.start : '22:00',
+          end: /^\d{2}:\d{2}$/.test(s.quietHours.end) ? s.quietHours.end : '08:00'
+        }
+      }
+      if ([100, 200, 400, 1000, 2000, 5000, 0].includes(Number(s.maxMessagesPerConv))) {
+        this.maxMessagesPerConv = Number(s.maxMessagesPerConv)
+      }
       // 广播画质 / 帧率（校验合法性，防止旧数据或非预期值）
       if (['sd', 'hd', 'origin'].includes(s.broadcastQuality)) {
         this.broadcastQuality = s.broadcastQuality
@@ -639,7 +672,7 @@ export const useStore = defineStore('app', {
       window.api.onBroadcastClosed((p) => {
         const reason = (p && p.reason) || 'closed'
         this.broadcast.viewerOpen = false
-        if (reason === 'teacher-stopped' || reason === 'leave') {
+        if (reason === 'teacher-stopped' || reason === 'leave' || reason === 'kicked') {
           this.broadcast.role = null
           this.broadcast.teacherStream = null
           this.broadcast.teacherInfo = null
@@ -661,9 +694,31 @@ export const useStore = defineStore('app', {
       this.playSound = !!val
       this._saveSettings()
     },
-    // 播放新消息提示音；受 playSound 开关与 soundUri 是否存在控制
+    // 判断当前时刻是否落在免打扰时段（支持跨午夜，start === end 表示全天免打扰）
+    isInQuietHours(now = new Date()) {
+      const q = this.quietHours
+      if (!q || !q.enabled) return false
+      const mins = now.getHours() * 60 + now.getMinutes()
+      const toMin = (s) => {
+        const [h, m] = String(s || '0:0').split(':').map(Number)
+        return (h || 0) * 60 + (m || 0)
+      }
+      const a = toMin(q.start)
+      const b = toMin(q.end)
+      if (a === b) return true
+      return a < b ? mins >= a && mins < b : mins >= a || mins < b
+    },
+    setMaxMessages(limit) {
+      this.maxMessagesPerConv = Number(limit)
+      this._saveSettings()
+    },
+    setQuietHours(obj) {
+      this.quietHours = { ...this.quietHours, ...obj }
+      this._saveSettings()
+    },
+    // 播放新消息提示音；受 playSound 开关、免打扰时段与 soundUri 是否存在控制
     playNotify() {
-      if (!this.playSound || !this.soundUri) return
+      if (!this.playSound || !this.soundUri || this.isInQuietHours()) return
       try {
         const a = new Audio(this.soundUri)
         a.volume = 0.6
@@ -1119,8 +1174,37 @@ export const useStore = defineStore('app', {
       return this.recorderDevices
     },
     getBroadcaster() {
-      if (!broadcaster) broadcaster = new TeacherBroadcaster(makeSendSignal())
+      if (!broadcaster) {
+        broadcaster = new TeacherBroadcaster(makeSendSignal(), (list) => {
+          this.broadcast.viewers = list
+          this.broadcast.studentCount = list.length
+        })
+      }
       return broadcaster
+    },
+    // 老师端一键提醒某个学生 / 全体学生（观看窗弹出提示横幅）
+    remindStudent(id, text) {
+      if (!broadcaster) return false
+      if (id === 'all') {
+        let n = 0
+        for (const v of this.broadcast.viewers) {
+          if (broadcaster.notifyStudent(v.id, text)) n++
+        }
+        return n
+      }
+      return broadcaster.notifyStudent(id, text)
+    },
+    // 老师端一键断开某个学生 / 全体学生
+    kickStudent(id) {
+      if (!broadcaster) return false
+      if (id === 'all') {
+        let n = 0
+        for (const v of [...this.broadcast.viewers]) {
+          if (broadcaster.kickStudent(v.id)) n++
+        }
+        return n
+      }
+      return broadcaster.kickStudent(id)
     },
     // 监听采集轨道结束：目标窗口被关闭 / 权限失效时 WGC 会结束该轨道，
     // 这里兜底自动停播，避免残留 capture session 反复抛 ProcessFrame failed。
@@ -1143,6 +1227,7 @@ export const useStore = defineStore('app', {
         this.broadcast.sourceId = sourceId
         this.broadcast.localStream = stream
         this.broadcast.teacherActive = true
+        this.broadcast.startedAt = Date.now()
         this.getBroadcaster().start(stream, profile.maxBitrate)
         for (const d of this.devices) {
           if (d.id !== this.self.id)
@@ -1189,7 +1274,9 @@ export const useStore = defineStore('app', {
       }
       this.broadcast.localStream = null
       this.broadcast.teacherActive = false
+      this.broadcast.startedAt = 0
       this.broadcast.studentCount = 0
+      this.broadcast.viewers = []
       this.broadcast.sourceId = null
       this.broadcast.role = null
       broadcaster = null
@@ -1200,9 +1287,10 @@ export const useStore = defineStore('app', {
       this.broadcast.role = 'student'
       this.broadcast.teacherInfo = teacher
       this.broadcast.viewerOpen = true
-      this.broadcast.invitingTeachers = this.broadcast.invitingTeachers.filter(
-        (t) => t.id !== teacher.id
-      )
+      // 注意：不要把老师从 invitingTeachers 里删掉。该列表是「正在广播的老师」的持久清单，
+      // 学生视图在 teacherInfo 已设置时会显示「已加入」卡片、隐藏本列表，不会重复显示；
+      // 一旦本端离开广播（role 复位、teacherInfo 清空），列表仍保留该老师，
+      // 「其它老师正在广播」区域才会重新出现它的「进入」按钮，允许再次加入。
       if (window.api.openBroadcastWindow) {
         window.api.openBroadcastWindow({
           id: teacher.id,
@@ -1241,8 +1329,17 @@ export const useStore = defineStore('app', {
           break
         case 'request':
           if (this.broadcast.role === 'teacher') {
-            this.getBroadcaster().addStudent({ id: from, ip: _from })
-            this.broadcast.studentCount = this.getBroadcaster().peers.size
+            const dev = this.devices.find((d) => d.id === from)
+            this.getBroadcaster().addStudent({
+              id: from,
+              ip: _from,
+              name: fromName || (dev && dev.name) || '学生'
+            })
+          }
+          break
+        case 'viewer-status':
+          if (this.broadcast.role === 'teacher') {
+            this.getBroadcaster().setViewerStatus(from, payload.status)
           }
           break
         case 'leave':
@@ -1250,7 +1347,6 @@ export const useStore = defineStore('app', {
           // 学生再次进入时 addStudent 会直接 return，导致新窗口连不上画面。
           if (this.broadcast.role === 'teacher') {
             this.getBroadcaster().removeStudent(from)
-            this.broadcast.studentCount = this.getBroadcaster().peers.size
           }
           break
         case 'offer':
@@ -1268,11 +1364,98 @@ export const useStore = defineStore('app', {
           }
           break
         case 'bye':
+          // 老师停止广播：无论本端是否已加入，都把该老师从「正在广播」清单移除，
+          // 避免留下僵尸条目（未加入时收到 bye 也要清，否则列表会显示一个已停播的老师）。
+          this.broadcast.invitingTeachers = this.broadcast.invitingTeachers.filter(
+            (t) => t.id !== from
+          )
           if (this.broadcast.role === 'student') {
             this.leaveBroadcast()
           }
           break
       }
     }
+  },
+
+  // ===== 自动更新：事件接收与界面状态 =====
+  // 主进程经 preload 推送 updater:event，由 App.vue 注册监听并转调本 action。
+  // 这样左侧工具栏进度环（App.vue）与设置页「检查更新」按钮（SettingsModal）都能读同一份状态。
+  onUpdateEvent(payload) {
+    if (!payload) return
+    const u = this.update
+    // 'feed' 仅表示「更新源变了」，是旁路通知，不参与弹窗内容
+    if (payload.channel === 'feed') {
+      u.data = { ...u.data, feed: payload.data }
+      return
+    }
+    u.channel = payload.channel
+    u.data = payload.data || {}
+    const VISIBLE = [
+      'update-available',
+      'download-progress',
+      'update-downloaded',
+      'update-not-available',
+      'error',
+      'dev-skip'
+    ]
+    if (!VISIBLE.includes(payload.channel)) return
+
+    // 新一轮发现新版本：重置后台下载/进度状态
+    if (payload.channel === 'update-available') {
+      u.bgDownload = false
+      u.downloading = true
+      u.downloaded = false
+      u.percent = 0
+      u.reopened = false
+    }
+    if (payload.channel === 'download-progress') {
+      u.downloading = true
+      u.percent = (payload.data && payload.data.percent) || 0
+    }
+    if (payload.channel === 'update-downloaded') {
+      u.downloading = false
+      u.downloaded = true
+      u.percent = 100
+    }
+    if (
+      payload.channel === 'update-not-available' ||
+      payload.channel === 'error' ||
+      payload.channel === 'dev-skip'
+    ) {
+      u.downloading = false
+      u.downloaded = false
+    }
+
+    // 后台下载期间，进度事件不再反复弹窗；但「用户手动重新打开过」则保持可见。
+    // 「下载完成」必须弹出提示让用户选择。
+    if (payload.channel === 'download-progress' && u.bgDownload && !u.reopened) {
+      u.visible = false
+      return
+    }
+    u.visible = true
+  },
+  // 用户点「后台下载」：收起弹窗，下载在后台继续，由左侧工具栏圆环展示进度
+  backgroundUpdate() {
+    this.update.bgDownload = true
+    this.update.visible = false
+  },
+  // 用户手动重新打开更新弹窗（点击工具栏进度环 / 设置里点「检查更新」且正在下载时）
+  reopenUpdateDialog() {
+    this.update.reopened = true
+    this.update.visible = true
+  },
+  // 用户关闭更新弹窗：清掉「已重新打开」标记，后续进度事件恢复「后台静默」行为
+  dismissUpdateDialog() {
+    this.update.visible = false
+    this.update.reopened = false
+  },
+  installUpdate() {
+    if (window.api) window.api.quitAndInstall()
+  },
+  // 设置页「检查更新」点击逻辑：
+  // · 正在下载或已下载完成 → 直接重新打开弹窗（无需重新发起检查）
+  // · 否则返回 false，由调用方走正常检查流程（弹窗由 updater:event 驱动）
+  shouldReshowUpdateDialog() {
+    return this.update.downloading || this.update.downloaded
   }
 })

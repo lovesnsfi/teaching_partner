@@ -3,7 +3,7 @@
     <header
       class="drag-region relative flex items-center gap-3 px-5 h-14 bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-md flex-none select-none"
     >
-      <span class="font-bold text-[15px] tracking-wide">局域网沟通广播</span>
+      <span class="font-bold text-[15px] tracking-wide">教学伴侣</span>
       <Avatar
         :avatar="store.self.avatar"
         :name="store.self.name || '我'"
@@ -70,13 +70,43 @@
           <span class="nav-label">录屏</span>
         </button>
         <button
-          class="nav-btn mt-auto"
-          title="设置"
-          @click="showSettings = true"
+          class="nav-btn"
+          title="网络自检"
+          @click="showDiagnostics = true"
         >
-          <el-icon><Setting /></el-icon>
-          <span class="nav-label">设置</span>
+          <el-icon><Odometer /></el-icon>
+          <span class="nav-label">自检</span>
         </button>
+        <div class="mt-auto flex flex-col items-center gap-2">
+          <button
+            class="nav-btn"
+            title="设置"
+            @click="showSettings = true"
+          >
+            <el-icon><Setting /></el-icon>
+            <span class="nav-label">设置</span>
+          </button>
+          <!-- 更新下载进度环：点击可重新打开更新弹窗。
+               仅在「用户已选后台下载、且正在下载或已就绪」且弹窗未显示时出现。 -->
+          <button
+            v-if="store.update.bgDownload && (store.update.downloading || store.update.downloaded) && !store.update.visible"
+            class="update-ring"
+            :title="store.update.downloaded ? '更新已就绪，点击查看' : '正在下载更新 ' + Math.floor(store.update.percent) + '%'"
+            @click="store.reopenUpdateDialog()"
+          >
+            <svg viewBox="0 0 36 36" class="w-9 h-9 -rotate-90">
+              <circle cx="18" cy="18" r="15" fill="none" stroke="#e2e8f0" stroke-width="3" />
+              <circle
+                cx="18" cy="18" r="15" fill="none"
+                :stroke="store.update.downloaded ? '#10b981' : '#3b82f6'"
+                stroke-width="3" stroke-linecap="round"
+                :stroke-dasharray="circumference"
+                :stroke-dashoffset="circumference * (1 - Math.min(100, store.update.percent) / 100)"
+              />
+            </svg>
+            <span class="update-ring-label">{{ store.update.downloaded ? '✓' : Math.floor(store.update.percent) + '%' }}</span>
+          </button>
+        </div>
       </nav>
 
       <!-- 主内容区：聊天 / 广播 / 录屏 三视图切换 -->
@@ -88,26 +118,36 @@
         <BroadcastView
           v-else-if="currentTab === 'broadcast'"
           class="flex-1 min-w-0"
+          @open-settings="showSettings = true"
         />
         <RecorderView v-else class="flex-1 min-w-0" />
       </div>
     </main>
 
-    <SettingsModal v-if="showSettings" @close="showSettings = false" />
+    <SettingsModal
+      v-if="showSettings"
+      @close="showSettings = false"
+      @open-diagnostics="openDiagnostics"
+    />
+    <DiagnosticsModal
+      v-if="showDiagnostics"
+      @close="showDiagnostics = false"
+    />
 
     <!-- 全局更新提示弹窗（自动检查 / 手动检查的结果都在此展示） -->
     <UpdateDialog
-      v-model:visible="update.visible"
-      :channel="update.channel"
-      :data="update.data"
-      @install="installUpdate"
-      @background="backgroundUpdate"
+      :visible="store.update.visible"
+      :channel="store.update.channel"
+      :data="store.update.data"
+      @update:visible="onUpdateVisible"
+      @install="store.installUpdate"
+      @background="store.backgroundUpdate"
     />
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, watch, onMounted } from 'vue'
+import { ref, watch, onMounted } from 'vue'
 import { useStore } from './store/index.js'
 import { loadAvatars } from './avatars.js'
 import DeviceList from './components/DeviceList.vue'
@@ -115,51 +155,31 @@ import ChatPanel from './components/ChatPanel.vue'
 import BroadcastView from './components/BroadcastView.vue'
 import RecorderView from './components/RecorderView.vue'
 import SettingsModal from './components/SettingsModal.vue'
+import DiagnosticsModal from './components/DiagnosticsModal.vue'
 import UpdateDialog from './components/UpdateDialog.vue'
 import Avatar from './components/Avatar.vue'
 
 const store = useStore()
 const currentTab = ref('chat')
 const showSettings = ref(false)
+const showDiagnostics = ref(false)
 
-// 自动更新弹窗状态：由主进程经 preload 推送的 updater:event 驱动
-const update = reactive({ visible: false, channel: '', data: {} })
-// 用户是否选择了「后台下载」：选了就静默下载，下载进度不再弹窗打扰，
-// 等下载完成再统一提示「已就绪，可重启」。
-const bgDownload = ref(false)
-// 仅这些事件会驱动更新弹窗切换内容
-const VISIBLE_CHANNELS = [
-  'update-available',
-  'download-progress',
-  'update-downloaded',
-  'update-not-available',
-  'error',
-  'dev-skip'
-]
+function openDiagnostics() {
+  showSettings.value = false
+  showDiagnostics.value = true
+}
+
+// 更新弹窗圆环周长：r=15 → 2πr ≈ 94.25
+const circumference = 2 * Math.PI * 15
+
+// 更新事件统一由 store.onUpdateEvent 处理；这里只负责把监听转交过去
 function onUpdateEvent(payload) {
-  if (!payload) return
-  // 'feed' 只是「当前更新源变了」的旁路通知，不参与弹窗内容，
-  // 若也覆盖 channel 会把正在显示的弹窗清空
-  if (payload.channel === 'feed') {
-    update.data = { ...update.data, feed: payload.data }
-    return
-  }
-  update.channel = payload.channel
-  update.data = payload.data || {}
-  if (!VISIBLE_CHANNELS.includes(payload.channel)) return
-  // 新一轮更新：重置「后台下载」标记
-  if (payload.channel === 'update-available') bgDownload.value = false
-  // 已经在后台下载时，下载进度不再反复弹窗；但「已完成」必须提示
-  if (payload.channel === 'download-progress' && bgDownload.value) return
-  update.visible = true
+  store.onUpdateEvent(payload)
 }
-// 用户点「后台下载」：收起弹窗，下载继续在后台进行
-function backgroundUpdate() {
-  bgDownload.value = true
-  update.visible = false
-}
-function installUpdate() {
-  if (window.api) window.api.quitAndInstall()
+// 弹窗可见性变化：用户主动关闭时清掉「已重新打开」标记，恢复后台静默行为
+function onUpdateVisible(v) {
+  if (v) store.update.visible = true
+  else store.dismissUpdateDialog()
 }
 
 onMounted(() => {
@@ -263,5 +283,34 @@ function onClose() {
 .nav-label {
   font-size: 11px;
   line-height: 1;
+}
+
+/* 左侧工具栏底部的更新进度环 */
+.update-ring {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  border-radius: 50%;
+}
+.update-ring:hover {
+  background: #f1f5f9;
+}
+.update-ring svg {
+  display: block;
+}
+.update-ring-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: #475569;
+  pointer-events: none;
 }
 </style>
